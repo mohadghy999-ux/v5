@@ -48,16 +48,44 @@ export function loadStoredDeviceCredentials(): StoredDeviceCredentials | null {
     const raw = localStorage.getItem(DEVICE_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as StoredDeviceCredentials;
-    if (parsed.deviceProfileId && parsed.deviceSecret) return parsed;
+    if (
+      typeof parsed?.deviceProfileId === 'string' &&
+      parsed.deviceProfileId.trim().length > 0 &&
+      typeof parsed?.deviceSecret === 'string' &&
+      parsed.deviceSecret.trim().length > 0
+    ) {
+      return {
+        deviceProfileId: parsed.deviceProfileId.trim(),
+        deviceSecret: parsed.deviceSecret.trim(),
+      };
+    }
     return null;
   } catch {
     return null;
   }
 }
 
+export function clearStoredDeviceCredentials(): void {
+  try {
+    localStorage.removeItem(DEVICE_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export function saveStoredDeviceCredentials(creds: StoredDeviceCredentials): void {
   try {
-    localStorage.setItem(DEVICE_STORAGE_KEY, JSON.stringify(creds));
+    if (!creds?.deviceProfileId?.trim() || !creds?.deviceSecret?.trim()) {
+      localStorage.removeItem(DEVICE_STORAGE_KEY);
+      return;
+    }
+    localStorage.setItem(
+      DEVICE_STORAGE_KEY,
+      JSON.stringify({
+        deviceProfileId: creds.deviceProfileId.trim(),
+        deviceSecret: creds.deviceSecret.trim(),
+      })
+    );
   } catch {
     // Ignore storage errors
   }

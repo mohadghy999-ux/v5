@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ApiError,
   apiRequest,
+  clearStoredDeviceCredentials,
   loadStoredDeviceCredentials,
   saveStoredDeviceCredentials,
   setImpersonationId,
@@ -41,32 +42,45 @@ export default function App() {
     }
   }, []);
 
-  const initDeviceProfile = useCallback(async () => {
-    const stored = loadStoredDeviceCredentials();
-    const isStandalone =
-      window.matchMedia('(display-mode: standalone)').matches ||
-      (window.navigator as unknown as { standalone?: boolean }).standalone === true;
-    const platform = isStandalone ? 'pwa' : /mobile|android|iphone|ipad/i.test(navigator.userAgent) ? 'mobile' : 'desktop';
+  const initDevicePromiseRef = useRef<Promise<{ deviceProfileId: string; deviceSecret: string }> | null>(null);
 
-    const res = await apiRequest<{
-      deviceProfileId: string;
-      deviceSecret: string;
-      accounts: DeviceAccount[];
-    }>('/api/student-devices/init', {
-      method: 'POST',
-      body: JSON.stringify({
-        deviceProfileId: stored?.deviceProfileId,
-        deviceSecret: stored?.deviceSecret,
-        deviceLabel: platform === 'pwa' ? 'تطبيق PWA' : platform === 'mobile' ? 'هاتف محمول' : 'حاسوب مكتبي',
-        platform,
-      }),
+  const initDeviceProfile = useCallback(async () => {
+    if (initDevicePromiseRef.current) {
+      return initDevicePromiseRef.current;
+    }
+
+    const promise = (async () => {
+      const stored = loadStoredDeviceCredentials();
+      const isStandalone =
+        window.matchMedia('(display-mode: standalone)').matches ||
+        (window.navigator as unknown as { standalone?: boolean }).standalone === true;
+      const platform = isStandalone ? 'pwa' : /mobile|android|iphone|ipad/i.test(navigator.userAgent) ? 'mobile' : 'desktop';
+
+      const res = await apiRequest<{
+        deviceProfileId: string;
+        deviceSecret: string;
+        accounts: DeviceAccount[];
+      }>('/api/student-devices/init', {
+        method: 'POST',
+        body: JSON.stringify({
+          deviceProfileId: stored?.deviceProfileId,
+          deviceSecret: stored?.deviceSecret,
+          deviceLabel: platform === 'pwa' ? 'تطبيق PWA' : platform === 'mobile' ? 'هاتف محمول' : 'حاسوب مكتبي',
+          platform,
+        }),
+      });
+
+      const creds = { deviceProfileId: res.deviceProfileId, deviceSecret: res.deviceSecret };
+      saveStoredDeviceCredentials(creds);
+      setDeviceCreds(creds);
+      setDeviceAccounts(res.accounts || []);
+      return creds;
+    })().finally(() => {
+      initDevicePromiseRef.current = null;
     });
 
-    const creds = { deviceProfileId: res.deviceProfileId, deviceSecret: res.deviceSecret };
-    saveStoredDeviceCredentials(creds);
-    setDeviceCreds(creds);
-    setDeviceAccounts(res.accounts || []);
-    return creds;
+    initDevicePromiseRef.current = promise;
+    return promise;
   }, []);
 
   const [sessionRestored, setSessionRestored] = useState(false);
@@ -133,6 +147,21 @@ export default function App() {
     }, 15_000);
     return () => window.clearInterval(timer);
   }, [bootstrap?.maintenanceMode, session?.role, loadBootstrap]);
+
+  useEffect(() => {
+    if (session) return;
+    const syncOnFocus = () => {
+      if (document.visibilityState === 'visible') {
+        void initDeviceProfile().catch(() => undefined);
+      }
+    };
+    window.addEventListener('focus', syncOnFocus);
+    document.addEventListener('visibilitychange', syncOnFocus);
+    return () => {
+      window.removeEventListener('focus', syncOnFocus);
+      document.removeEventListener('visibilitychange', syncOnFocus);
+    };
+  }, [session, initDeviceProfile]);
 
   useRealtime(
     session ? (session.kind === 'team' ? 'team' : 'user') : null,
@@ -211,25 +240,47 @@ export default function App() {
     );
   };
 
+  const isInvalidDeviceError = (err: unknown) =>
+    err instanceof ApiError &&
+    err.status === 401 &&
+    (err.code === 'INVALID_DEVICE_PROFILE' || err.message.includes('تعريف الجهاز'));
+
   const handleSwitchDeviceAccount = async (targetStudentId: number) => {
-    const creds = deviceCreds || (await initDeviceProfile());
+    const creds = loadStoredDeviceCredentials() || deviceCreds || (await initDeviceProfile());
     const targetAccount = deviceAccounts.find((a) => a.id === targetStudentId);
     const isTeamTarget = targetStudentId === -1 || targetAccount?.role === 'team';
-    const res = await apiRequest<{
+
+    let res: {
       token: string;
       role?: AuthSession['role'];
       label?: string;
       user: AuthSession['user'];
       accounts: DeviceAccount[];
-    }>('/api/student-devices/switch', {
-      method: 'POST',
-      body: JSON.stringify({
-        deviceProfileId: creds.deviceProfileId,
-        deviceSecret: creds.deviceSecret,
-        targetStudentId,
-        ...(isTeamTarget ? { targetRole: 'team' } : {}),
-      }),
-    });
+    };
+    try {
+      res = await apiRequest('/api/student-devices/switch', {
+        method: 'POST',
+        body: JSON.stringify({
+          deviceProfileId: creds.deviceProfileId,
+          deviceSecret: creds.deviceSecret,
+          targetStudentId,
+          ...(isTeamTarget ? { targetRole: 'team' } : {}),
+        }),
+      });
+    } catch (err) {
+      if (isInvalidDeviceError(err)) {
+        clearStoredDeviceCredentials();
+        await initDeviceProfile().catch(() => {
+          setDeviceCreds(null);
+          setDeviceAccounts([]);
+        });
+        throw new Error(
+          'انتهت صلاحية الربط السريع المحفوظ على هذا الجهاز. يرجى تسجيل الدخول أدناه لإعادة حفظ الحساب تلقائياً.'
+        );
+      }
+      throw err;
+    }
+
     setMemoryToken(res.token);
     setImpersonationId(null);
     setDeviceAccounts(res.accounts);
@@ -256,7 +307,7 @@ export default function App() {
     password: string,
     role?: 'student' | 'teacher' | 'sheikh' | 'team'
   ) => {
-    const creds = deviceCreds || (await initDeviceProfile());
+    const creds = loadStoredDeviceCredentials() || deviceCreds || (await initDeviceProfile());
     const callAdd = (activeCreds: { deviceProfileId: string; deviceSecret: string }) =>
       apiRequest<{
         token: string;
@@ -286,8 +337,8 @@ export default function App() {
     try {
       res = await callAdd(creds);
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401 && err.message.includes('تعريف الجهاز')) {
-        saveStoredDeviceCredentials({ deviceProfileId: '', deviceSecret: '' });
+      if (isInvalidDeviceError(err)) {
+        clearStoredDeviceCredentials();
         const freshCreds = await initDeviceProfile();
         res = await callAdd(freshCreds);
       } else {
@@ -316,18 +367,31 @@ export default function App() {
   };
 
   const handleRemoveDeviceAccount = async (studentId: number) => {
-    if (!deviceCreds) return;
+    const creds = loadStoredDeviceCredentials() || deviceCreds;
+    if (!creds) return;
     const isTeamTarget = studentId === -1;
-    const res = await apiRequest<{ accounts: DeviceAccount[] }>('/api/student-devices/remove-account', {
-      method: 'POST',
-      body: JSON.stringify({
-        deviceProfileId: deviceCreds.deviceProfileId,
-        deviceSecret: deviceCreds.deviceSecret,
-        studentId,
-        ...(isTeamTarget ? { role: 'team' } : {}),
-      }),
-    });
-    setDeviceAccounts(res.accounts);
+    try {
+      const res = await apiRequest<{ accounts: DeviceAccount[] }>('/api/student-devices/remove-account', {
+        method: 'POST',
+        body: JSON.stringify({
+          deviceProfileId: creds.deviceProfileId,
+          deviceSecret: creds.deviceSecret,
+          studentId,
+          ...(isTeamTarget ? { role: 'team' } : {}),
+        }),
+      });
+      setDeviceAccounts(res.accounts);
+    } catch (err) {
+      if (isInvalidDeviceError(err)) {
+        clearStoredDeviceCredentials();
+        await initDeviceProfile().catch(() => {
+          setDeviceCreds(null);
+          setDeviceAccounts([]);
+        });
+      } else {
+        throw err;
+      }
+    }
     if ((isTeamTarget && session?.kind === 'team') || (!isTeamTarget && session?.user?.id === studentId)) {
       await handleLogout();
     }
@@ -369,12 +433,14 @@ export default function App() {
   };
 
   const handleLogout = async () => {
-    await apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
+    await Promise.allSettled([
+      apiRequest('/api/auth/logout', { method: 'POST' }),
+      initDeviceProfile(),
+    ]);
     setMemoryToken(null);
     setImpersonationId(null);
     setSession(null);
     setTokenVersion((v) => v + 1);
-    void initDeviceProfile().catch(() => undefined);
   };
 
   const handleExitToAccountPortal = async () => {

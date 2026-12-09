@@ -21,7 +21,7 @@ import {
   Trophy,
   UserCheck,
 } from 'lucide-react';
-import { ApiError, apiRequest, setMemoryToken } from '../lib/api';
+import { ApiError, apiRequest, loadStoredDeviceCredentials, setMemoryToken } from '../lib/api';
 import type { AuthSession, BootstrapData, DeviceAccount } from '../types';
 import { PWAInstallButton } from './PWAInstallButton';
 import { PlatformTourVideoModal } from './PlatformTourVideoModal';
@@ -146,14 +146,15 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
           }),
         });
 
-        if (deviceCreds) {
+        const activeCreds = deviceCreds || loadStoredDeviceCredentials();
+        if (activeCreds) {
           const alreadyLinked = deviceAccounts.some((a) => a.id === data.user.id);
           if (!alreadyLinked) {
             await apiRequest('/api/student-devices/add-account', {
               method: 'POST',
               body: JSON.stringify({
-                deviceProfileId: deviceCreds.deviceProfileId,
-                deviceSecret: deviceCreds.deviceSecret,
+                deviceProfileId: activeCreds.deviceProfileId,
+                deviceSecret: activeCreds.deviceSecret,
                 username: stdLoginUsername,
                 password: stdLoginPassword,
                 role: 'student',
@@ -315,11 +316,12 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     setError(null);
     setLoading(true);
     try {
+      const activeCreds = deviceCreds || loadStoredDeviceCredentials();
       const data = await apiRequest<{ token: string; label: string }>('/api/auth/team/login', {
         method: 'POST',
         body: JSON.stringify({
           accessCode: teamAccessCode,
-          ...(deviceCreds ? { deviceProfileId: deviceCreds.deviceProfileId, deviceSecret: deviceCreds.deviceSecret } : {}),
+          ...(activeCreds ? { deviceProfileId: activeCreds.deviceProfileId, deviceSecret: activeCreds.deviceSecret } : {}),
         }),
       });
       onAuthenticated(data.token, {

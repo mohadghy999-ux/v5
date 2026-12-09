@@ -1552,7 +1552,7 @@ export function registerRoutes(app: Express): void {
         deviceProfileId
       );
       if (!profile || !verifySecret(deviceSecret, profile.device_secret_hash)) {
-        res.status(401).json({ error: 'تعريف الجهاز غير صالح.' });
+        res.status(401).json({ error: 'تعريف الجهاز غير صالح.', code: 'INVALID_DEVICE_PROFILE' });
         return;
       }
 
@@ -1604,7 +1604,7 @@ export function registerRoutes(app: Express): void {
       );
 
       if (!profile || !verifySecret(deviceSecret, profile.device_secret_hash)) {
-        res.status(401).json({ error: 'تعريف الجهاز غير صالح.' });
+        res.status(401).json({ error: 'تعريف الجهاز غير صالح.', code: 'INVALID_DEVICE_PROFILE' });
         return;
       }
 
@@ -1745,7 +1745,7 @@ export function registerRoutes(app: Express): void {
       );
 
       if (!profile || !verifySecret(deviceSecret, profile.device_secret_hash)) {
-        res.status(401).json({ error: 'تعريف الجهاز غير صالح.' });
+        res.status(401).json({ error: 'تعريف الجهاز غير صالح.', code: 'INVALID_DEVICE_PROFILE' });
         return;
       }
 
@@ -1890,7 +1890,7 @@ export function registerRoutes(app: Express): void {
       );
 
       if (!profile || !verifySecret(deviceSecret, profile.device_secret_hash)) {
-        res.status(401).json({ error: 'تعريف الجهاز غير صالح.' });
+        res.status(401).json({ error: 'تعريف الجهاز غير صالح.', code: 'INVALID_DEVICE_PROFILE' });
         return;
       }
 
