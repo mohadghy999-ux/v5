@@ -23,6 +23,7 @@ export interface MessagingSettingsRow {
   telegram_enabled?: number;
   telegram_sheikh_chat_id?: string | null;
   telegram_group_chat_id?: string | null;
+  telegram_group_invite_link?: string | null;
   telegram_last_daily_absence_date?: string | null;
   telegram_last_weekly_report_week_key?: string | null;
   updated_at: string;

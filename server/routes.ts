@@ -45,10 +45,14 @@ import {
   getMessagingSettings,
 } from './reports.ts';
 import {
+  DEFAULT_TELEGRAM_GROUP_CHAT_ID,
   configureTelegramBotAndWebhook,
   getEffectiveTelegramBotToken,
+  getEffectiveTelegramGroupChatId,
   getTelegramStatusPayload,
   handleTelegramWebhookUpdate,
+  isValidTelegramInviteLink,
+  resolveTelegramGroupInviteLink,
   runScheduledTelegramCron,
   sendTelegramDailyAbsenceReports,
   sendTelegramGroupNotification,
@@ -2045,6 +2049,12 @@ export function registerRoutes(app: Express): void {
       const botToken = getEffectiveTelegramBotToken(msgSettings);
       const botUsername = (msgSettings.telegram_bot_username || '').trim();
       const telegramConnectUrl = botUsername ? `https://t.me/${botUsername}` : 'https://t.me';
+      const telegramGroupChatId = getEffectiveTelegramGroupChatId(msgSettings);
+      const groupInviteResult = await resolveTelegramGroupInviteLink(msgSettings).catch(() => ({
+        inviteUrl: null,
+        groupChatId: telegramGroupChatId,
+        source: 'unavailable' as const,
+      }));
 
       const points = await getStudentPointsSummary(targetStudentId);
       const memorization = await db.all(
@@ -2092,6 +2102,8 @@ export function registerRoutes(app: Express): void {
           botUsername: botUsername || null,
           botLink: botUsername ? `https://t.me/${botUsername}` : 'https://t.me',
           connectUrl: telegramConnectUrl,
+          groupChatId: telegramGroupChatId || DEFAULT_TELEGRAM_GROUP_CHAT_ID,
+          groupInviteUrl: groupInviteResult.inviteUrl || null,
         },
         points,
         memorization,
@@ -2138,6 +2150,32 @@ export function registerRoutes(app: Express): void {
       }
 
       res.json({ ok: true });
+    })
+  );
+
+  app.post(
+    '/api/student/telegram-group-invite',
+    authenticate,
+    requireRoles('student', 'sheikh', 'team'),
+    ah(async (_req: AuthenticatedRequest, res) => {
+      const resolved = await resolveTelegramGroupInviteLink(undefined, { forceRefresh: true });
+      if (!resolved.inviteUrl) {
+        res.json({
+          ok: false,
+          inviteUrl: null,
+          groupChatId: resolved.groupChatId || DEFAULT_TELEGRAM_GROUP_CHAT_ID,
+          message:
+            resolved.error ||
+            `تعذر جلب رابط الانضمام لجروب التليجرام (${resolved.groupChatId || DEFAULT_TELEGRAM_GROUP_CHAT_ID}) تلقائياً — يُرجى من الإدارة إضافة البوت كمشرف في الجروب أو وضع رابط الدعوة في إعدادات الربط والتقارير.`,
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        inviteUrl: resolved.inviteUrl,
+        groupChatId: resolved.groupChatId,
+        source: resolved.source,
+      });
     })
   );
 
@@ -4832,21 +4870,39 @@ export function registerRoutes(app: Express): void {
       weekly_reports_hour,
       telegram_enabled,
       telegram_group_chat_id,
+      telegram_group_invite_link,
       telegram_sheikh_chat_id,
     } = req.body || {};
 
     const current = await getMessagingSettings();
 
-    let nextGroupChatId = current.telegram_group_chat_id || null;
+    const prevGroupChatId = current.telegram_group_chat_id || DEFAULT_TELEGRAM_GROUP_CHAT_ID;
+    let nextGroupChatId = prevGroupChatId;
     if (typeof telegram_group_chat_id === 'string') {
       const trimmed = telegram_group_chat_id.trim();
       if (!trimmed) {
-        nextGroupChatId = null;
+        nextGroupChatId = DEFAULT_TELEGRAM_GROUP_CHAT_ID;
       } else if (!validateTelegramChatIdFormat(trimmed)) {
-        res.status(400).json({ error: 'صيغة معرّف جروب التليجرام غير صالحة (يجب أن يكون رقماً مثل -1001234567890).' });
+        res.status(400).json({ error: 'صيغة معرّف جروب التليجرام غير صالحة (يجب أن يكون رقماً مثل -5257221189 أو -1001234567890).' });
         return;
       } else {
         nextGroupChatId = trimmed;
+      }
+    }
+
+    let nextGroupInviteLink =
+      nextGroupChatId !== prevGroupChatId ? null : current.telegram_group_invite_link || null;
+    if (typeof telegram_group_invite_link === 'string') {
+      const trimmedInvite = telegram_group_invite_link.trim();
+      if (!trimmedInvite) {
+        nextGroupInviteLink = null;
+      } else if (!isValidTelegramInviteLink(trimmedInvite)) {
+        res.status(400).json({
+          error: 'صيغة رابط دعوة جروب التليجرام غير صالحة — يجب أن يبدأ بـ https://t.me/+... أو https://t.me/...',
+        });
+        return;
+      } else {
+        nextGroupInviteLink = trimmedInvite;
       }
     }
 
@@ -4891,6 +4947,7 @@ export function registerRoutes(app: Express): void {
          weekly_reports_hour = ?,
          telegram_enabled = ?,
          telegram_group_chat_id = ?,
+         telegram_group_invite_link = ?,
          telegram_sheikh_chat_id = ?,
          updated_at = ?
        WHERE id = 1`,
@@ -4902,9 +4959,21 @@ export function registerRoutes(app: Express): void {
       hourWeek,
       telegram_enabled === undefined ? Number(current.telegram_enabled ?? 0) : telegram_enabled ? 1 : 0,
       nextGroupChatId,
+      nextGroupInviteLink,
       nextSheikhChatId,
       now
     );
+
+    if (!nextGroupInviteLink && nextGroupChatId) {
+      await resolveTelegramGroupInviteLink(
+        {
+          ...current,
+          telegram_group_chat_id: nextGroupChatId,
+          telegram_group_invite_link: null,
+        },
+        { forceRefresh: true }
+      ).catch(() => undefined);
+    }
 
     await logAudit({
       actorType: req.auth!.role,
@@ -4931,6 +5000,7 @@ export function registerRoutes(app: Express): void {
       const {
         telegram_bot_token,
         telegram_group_chat_id,
+        telegram_group_invite_link,
         telegram_sheikh_chat_id,
         telegram_enabled,
       } = req.body || {};
@@ -4958,6 +5028,8 @@ export function registerRoutes(app: Express): void {
           botTokenInput: typeof telegram_bot_token === 'string' ? telegram_bot_token : undefined,
           groupChatIdInput:
             typeof telegram_group_chat_id === 'string' ? telegram_group_chat_id : undefined,
+          groupInviteLinkInput:
+            typeof telegram_group_invite_link === 'string' ? telegram_group_invite_link : undefined,
           sheikhChatIdInput:
             typeof telegram_sheikh_chat_id === 'string' ? telegram_sheikh_chat_id : undefined,
           enabled: telegram_enabled === undefined ? true : Boolean(telegram_enabled),
@@ -4992,6 +5064,42 @@ export function registerRoutes(app: Express): void {
           error: err instanceof Error ? err.message : 'تعذر إرسال رسالة الاختبار إلى جروب التليجرام.',
         });
       }
+    })
+  );
+
+  app.post(
+    '/api/admin/telegram/fetch-group-invite',
+    authenticate,
+    requireRoles('sheikh', 'team'),
+    ah(async (req: AuthenticatedRequest, res) => {
+      const overrideGroupId =
+        typeof req.body?.telegram_group_chat_id === 'string'
+          ? req.body.telegram_group_chat_id.trim()
+          : undefined;
+      if (overrideGroupId && !validateTelegramChatIdFormat(overrideGroupId)) {
+        res.status(400).json({
+          error: 'صيغة معرّف جروب التليجرام غير صالحة (يجب أن يكون رقماً مثل -5257221189 أو -1001234567890).',
+        });
+        return;
+      }
+      const resolved = await resolveTelegramGroupInviteLink(undefined, {
+        forceRefresh: true,
+        groupChatIdOverride: overrideGroupId,
+      });
+      if (!resolved.inviteUrl) {
+        res.status(400).json({
+          error:
+            resolved.error ||
+            'تعذر جلب رابط الدعوة تلقائياً — تأكد من إضافة البوت كمشرف (Admin) داخل الجروب مع صلاحية دعوة المستخدمين.',
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        inviteUrl: resolved.inviteUrl,
+        groupChatId: resolved.groupChatId,
+        ...(await getTelegramStatusPayload()),
+      });
     })
   );
 

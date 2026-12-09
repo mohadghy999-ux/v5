@@ -67,7 +67,10 @@ export const TelegramReportsPanel: React.FC<TelegramReportsPanelProps> = ({
   const [telegramBotToken, setTelegramBotToken] = useState('');
   const [editingTelegramToken, setEditingTelegramToken] = useState(false);
   const [telegramGroupChatId, setTelegramGroupChatId] = useState(
-    initialStatus?.settings.telegram_group_chat_id || ''
+    initialStatus?.settings.telegram_group_chat_id || '-5257221189'
+  );
+  const [telegramGroupInviteLink, setTelegramGroupInviteLink] = useState(
+    initialStatus?.settings.telegram_group_invite_link || 'https://t.me/+HDiZSQu9EAdkYTZk'
   );
   const [telegramSheikhChatId, setTelegramSheikhChatId] = useState(
     initialStatus?.settings.telegram_sheikh_chat_id || ''
@@ -107,7 +110,10 @@ export const TelegramReportsPanel: React.FC<TelegramReportsPanelProps> = ({
   const statusDataRef = useRef<TelegramStatusPayload | null>(initialStatus);
 
   const applySettingsDraft = useCallback((data: TelegramStatusPayload) => {
-    setTelegramGroupChatId(data.settings.telegram_group_chat_id || '');
+    setTelegramGroupChatId(data.settings.telegram_group_chat_id || '-5257221189');
+    setTelegramGroupInviteLink(
+      data.settings.telegram_group_invite_link || 'https://t.me/+HDiZSQu9EAdkYTZk'
+    );
     setTelegramSheikhChatId(data.settings.telegram_sheikh_chat_id || '');
     setTelegramEnabled(Boolean(data.settings.telegram_enabled));
     setDailyEnabled(Boolean(data.settings.daily_absence_enabled));
@@ -188,6 +194,7 @@ export const TelegramReportsPanel: React.FC<TelegramReportsPanelProps> = ({
         body: JSON.stringify({
           ...(trimmedToken ? { telegram_bot_token: trimmedToken } : {}),
           telegram_group_chat_id: telegramGroupChatId.trim(),
+          telegram_group_invite_link: telegramGroupInviteLink.trim(),
           telegram_sheikh_chat_id: telegramSheikhChatId.trim(),
           telegram_enabled: hasTelegramToken ? telegramEnabled : true,
         }),
@@ -245,6 +252,35 @@ export const TelegramReportsPanel: React.FC<TelegramReportsPanelProps> = ({
     }
   };
 
+  const handleFetchGroupInviteLink = async () => {
+    setActionLoading('fetch_group_invite');
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<
+        TelegramStatusPayload & {
+          ok: boolean;
+          inviteUrl: string;
+          groupChatId: string;
+        }
+      >('/api/admin/telegram/fetch-group-invite', {
+        method: 'POST',
+        body: JSON.stringify({
+          telegram_group_chat_id: telegramGroupChatId.trim(),
+        }),
+      });
+      statusDataRef.current = res;
+      setStatusData(res);
+      applySettingsDraft(res);
+      setNotice(`تم جلب وحفظ رابط انضمام الطلاب لجروب التليجرام (${res.groupChatId}) بنجاح ✓`);
+      onChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر جلب رابط دعوة جروب التليجرام تلقائياً.');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
   const handleSaveScheduleSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     setActionLoading('save_schedule');
@@ -257,6 +293,7 @@ export const TelegramReportsPanel: React.FC<TelegramReportsPanelProps> = ({
           method: 'PATCH',
           body: JSON.stringify({
             telegram_group_chat_id: telegramGroupChatId.trim(),
+            telegram_group_invite_link: telegramGroupInviteLink.trim(),
             telegram_sheikh_chat_id: telegramSheikhChatId.trim(),
             telegram_enabled: telegramEnabled,
             daily_absence_enabled: dailyEnabled,
@@ -618,7 +655,7 @@ export const TelegramReportsPanel: React.FC<TelegramReportsPanelProps> = ({
               <input
                 type="text"
                 dir="ltr"
-                placeholder="-1001234567890"
+                placeholder="-5257221189"
                 value={telegramGroupChatId}
                 onChange={(e) => setTelegramGroupChatId(e.target.value)}
                 className="flex-1 rounded-xl border border-sky-200 bg-white px-3.5 py-2.5 text-xs font-mono-num focus:border-[#229ED9] focus:outline-none"
@@ -638,15 +675,43 @@ export const TelegramReportsPanel: React.FC<TelegramReportsPanelProps> = ({
               </button>
             </div>
 
+            <div className="pt-1 space-y-1.5">
+              <label className="block text-[11px] font-extrabold text-sky-950">
+                رابط دعوة انضمام الطلاب للجروب (يظهر لزر «دخول جروب التليجرام» في صفحة الطلاب)
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="url"
+                  dir="ltr"
+                  placeholder="https://t.me/+... (أو اضغط جلب تلقائياً بعد إضافة البوت مشرفاً)"
+                  value={telegramGroupInviteLink}
+                  onChange={(e) => setTelegramGroupInviteLink(e.target.value)}
+                  className="flex-1 rounded-xl border border-sky-200 bg-white px-3.5 py-2 text-xs font-mono-num focus:border-[#229ED9] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={actionLoading === 'fetch_group_invite' || !hasTelegramToken || !effectiveGroupChatId}
+                  onClick={handleFetchGroupInviteLink}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-sky-300 bg-white px-3.5 py-2 text-xs font-extrabold text-[#0077A8] hover:bg-sky-100 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                >
+                  {actionLoading === 'fetch_group_invite' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Link2 className="h-3.5 w-3.5" />
+                  )}
+                  جلب رابط الجروب تلقائياً
+                </button>
+              </div>
+            </div>
+
             <div className="rounded-xl bg-white/90 border border-sky-100 p-2.5 text-[11px] leading-relaxed text-slate-700 space-y-1">
-              <div className="font-bold text-sky-900">كيف تحصل على رقم الجروب تلقائياً؟</div>
+              <div className="font-bold text-sky-900">كيف تحصل على رقم الجروب أو رابط الدعوة تلقائياً؟</div>
               <div>
                 أضف البوت إلى جروب التليجرام واجعله مشرفاً (Admin)، ثم اكتب الأمر{' '}
                 <code className="rounded bg-sky-100 px-1.5 py-0.5 font-mono-num font-bold text-sky-900" dir="ltr">
                   /id
                 </code>{' '}
-                داخل الجروب؛ وسيرد عليك البوت فوراً برقم الجروب (مثل{' '}
-                <span className="font-mono-num" dir="ltr">-1001234567890</span>) لتنسخه وتضعه هنا.
+                داخل الجروب؛ أو اضغط «جلب رابط الجروب تلقائياً» لتفعيل زر دخول الجروب للطلاب مباشرة.
               </div>
               <div className="text-[10px] text-slate-500">
                 تُرسل قائمة الغياب اليومي والتنبيهات العامة تلقائياً إلى هذا الجروب عند تفعيل الجدولة أو الضغط على الإرسال.

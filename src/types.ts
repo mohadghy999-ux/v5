@@ -215,6 +215,7 @@ export interface TelegramSettings {
   telegram_bot_username: string;
   telegram_sheikh_chat_id: string;
   telegram_group_chat_id: string;
+  telegram_group_invite_link: string;
   effective_group_chat_id: string;
   hasEnvGroupChatId: boolean;
   telegram_last_daily_absence_date: string | null;

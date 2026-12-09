@@ -76,12 +76,15 @@ export function getEffectiveTelegramBotToken(settings?: Partial<MessagingSetting
   return envToken;
 }
 
+export const DEFAULT_TELEGRAM_GROUP_CHAT_ID = '-5257221189';
+export const DEFAULT_TELEGRAM_GROUP_INVITE_LINK = 'https://t.me/+HDiZSQu9EAdkYTZk';
+
 export function getEffectiveTelegramGroupChatId(settings?: Partial<MessagingSettingsRow> | null): string {
   const dbGroup = typeof settings?.telegram_group_chat_id === 'string' ? settings.telegram_group_chat_id.trim() : '';
   if (dbGroup) return dbGroup;
   const envGroup =
     typeof process.env.TELEGRAM_GROUP_CHAT_ID === 'string' ? process.env.TELEGRAM_GROUP_CHAT_ID.trim() : '';
-  return envGroup;
+  return envGroup || DEFAULT_TELEGRAM_GROUP_CHAT_ID;
 }
 
 export function validateTelegramBotTokenFormat(token: string): boolean {
@@ -90,6 +93,14 @@ export function validateTelegramBotTokenFormat(token: string): boolean {
 
 export function validateTelegramChatIdFormat(chatId: string): boolean {
   return /^-?\d{5,20}$/.test(chatId.trim());
+}
+
+export function isValidTelegramInviteLink(rawUrl: string): boolean {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return false;
+  return /^https:\/\/(t\.me|telegram\.me)\/(\+[A-Za-z0-9_-]{8,64}|joinchat\/[A-Za-z0-9_-]{8,64}|[a-zA-Z][a-zA-Z0-9_]{3,31})(\?[A-Za-z0-9_=&-]*)?$/.test(
+    trimmed
+  );
 }
 
 export function formatMarkdownTextToTelegramHtml(raw: string): string {
@@ -152,6 +163,136 @@ async function callTelegramApi<T = unknown>(
   return data.result as T;
 }
 
+export async function resolveTelegramGroupInviteLink(
+  settingsArg?: Partial<MessagingSettingsRow> | null,
+  options?: { forceRefresh?: boolean; groupChatIdOverride?: string }
+): Promise<{
+  inviteUrl: string | null;
+  groupChatId: string;
+  source: 'saved' | 'bot_api' | 'unavailable';
+  error?: string;
+}> {
+  const settings = settingsArg ? settingsArg : await getMessagingSettings();
+  const groupChatId =
+    (options?.groupChatIdOverride ? normalizeArabicDigits(options.groupChatIdOverride).trim() : '') ||
+    getEffectiveTelegramGroupChatId(settings);
+  const savedInvite =
+    typeof settings?.telegram_group_invite_link === 'string' &&
+    isValidTelegramInviteLink(settings.telegram_group_invite_link)
+      ? settings.telegram_group_invite_link.trim()
+      : groupChatId === DEFAULT_TELEGRAM_GROUP_CHAT_ID
+      ? DEFAULT_TELEGRAM_GROUP_INVITE_LINK
+      : null;
+
+  if (!options?.forceRefresh && !options?.groupChatIdOverride && savedInvite) {
+    return { inviteUrl: savedInvite, groupChatId, source: 'saved' };
+  }
+
+  const botToken = getEffectiveTelegramBotToken(settings);
+  if (!botToken || !groupChatId || !validateTelegramChatIdFormat(groupChatId)) {
+    return {
+      inviteUrl: savedInvite,
+      groupChatId,
+      source: savedInvite ? 'saved' : 'unavailable',
+      error: !botToken
+        ? 'لم يتم ضبط توكن بوت تليجرام بعد لجلب رابط الدعوة تلقائياً.'
+        : 'معرّف جروب التليجرام غير صالح.',
+    };
+  }
+
+  const candidateIds = [groupChatId];
+  // Telegram groups sometimes migrate to -100 supergroup IDs; try both if needed
+  if (/^-\d+$/.test(groupChatId) && !groupChatId.startsWith('-100')) {
+    candidateIds.push(`-100${groupChatId.slice(1)}`);
+  }
+
+  let lastError: string | undefined;
+  let resolvedUrl: string | null = null;
+  let resolvedChatId = groupChatId;
+
+  for (const cid of candidateIds) {
+    try {
+      const chatInfo = await callTelegramApi<{
+        id?: number;
+        username?: string;
+        invite_link?: string;
+      }>(botToken, 'getChat', { chat_id: cid }, 8_000);
+
+      if (chatInfo?.id) {
+        resolvedChatId = String(chatInfo.id);
+      }
+      if (chatInfo?.username && /^[a-zA-Z][a-zA-Z0-9_]{3,31}$/.test(chatInfo.username)) {
+        const publicUrl = `https://t.me/${chatInfo.username}`;
+        if (isValidTelegramInviteLink(publicUrl)) {
+          resolvedUrl = publicUrl;
+          break;
+        }
+      }
+      if (chatInfo?.invite_link && isValidTelegramInviteLink(chatInfo.invite_link)) {
+        resolvedUrl = chatInfo.invite_link.trim();
+        break;
+      }
+
+      try {
+        const exported = await callTelegramApi<string>(
+          botToken,
+          'exportChatInviteLink',
+          { chat_id: resolvedChatId },
+          8_000
+        );
+        if (typeof exported === 'string' && isValidTelegramInviteLink(exported)) {
+          resolvedUrl = exported.trim();
+          break;
+        }
+      } catch (exportErr) {
+        lastError = exportErr instanceof Error ? exportErr.message : String(exportErr);
+      }
+
+      try {
+        const created = await callTelegramApi<{ invite_link?: string }>(
+          botToken,
+          'createChatInviteLink',
+          { chat_id: resolvedChatId, name: 'دخول طلاب المنصة' },
+          8_000
+        );
+        if (created?.invite_link && isValidTelegramInviteLink(created.invite_link)) {
+          resolvedUrl = created.invite_link.trim();
+          break;
+        }
+      } catch (createErr) {
+        lastError = createErr instanceof Error ? createErr.message : String(createErr);
+      }
+    } catch (chatErr) {
+      lastError = chatErr instanceof Error ? chatErr.message : String(chatErr);
+    }
+  }
+
+  if (resolvedUrl) {
+    const now = new Date().toISOString();
+    await db
+      .run(
+        `UPDATE whatsapp_settings
+         SET telegram_group_invite_link = ?,
+             telegram_group_chat_id = COALESCE(NULLIF(TRIM(telegram_group_chat_id), ''), ?),
+             updated_at = ?
+         WHERE id = 1`,
+        resolvedUrl,
+        resolvedChatId,
+        now
+      )
+      .catch(() => undefined);
+
+    return { inviteUrl: resolvedUrl, groupChatId: resolvedChatId, source: 'bot_api' };
+  }
+
+  return {
+    inviteUrl: savedInvite,
+    groupChatId,
+    source: savedInvite ? 'saved' : 'unavailable',
+    error: lastError || 'تعذر جلب رابط الدعوة تلقائياً — تأكد من إضافة البوت كمشرف (Admin) مع صلاحية دعوة المستخدمين أو الصق رابط الدعوة يدوياً في الإعدادات.',
+  };
+}
+
 export async function sendTelegramMessage(params: {
   botToken: string;
   chatId: string | number;
@@ -209,6 +350,7 @@ export async function sendTelegramMessage(params: {
 export async function configureTelegramBotAndWebhook(options: {
   botTokenInput?: string;
   groupChatIdInput?: string;
+  groupInviteLinkInput?: string;
   sheikhChatIdInput?: string;
   enabled?: boolean;
   originUrl?: string | null;
@@ -234,15 +376,29 @@ export async function configureTelegramBotAndWebhook(options: {
     throw new Error('صيغة TELEGRAM_BOT_TOKEN غير صحيحة — يجب أن تكون مثل 123456789:ABCdef...');
   }
 
-  let nextGroupChatId = settings.telegram_group_chat_id || null;
+  const prevGroupChatId = settings.telegram_group_chat_id || DEFAULT_TELEGRAM_GROUP_CHAT_ID;
+  let nextGroupChatId = prevGroupChatId;
   if (typeof options.groupChatIdInput === 'string') {
     const cleanGroup = normalizeArabicDigits(options.groupChatIdInput).trim();
     if (!cleanGroup) {
-      nextGroupChatId = null;
+      nextGroupChatId = DEFAULT_TELEGRAM_GROUP_CHAT_ID;
     } else if (!validateTelegramChatIdFormat(cleanGroup)) {
-      throw new Error('صيغة معرّف جروب التليجرام (TELEGRAM_GROUP_CHAT_ID) غير صالحة — يجب أن يكون رقماً مثل -1001234567890.');
+      throw new Error('صيغة معرّف جروب التليجرام (TELEGRAM_GROUP_CHAT_ID) غير صالحة — يجب أن يكون رقماً مثل -5257221189 أو -1001234567890.');
     } else {
       nextGroupChatId = cleanGroup;
+    }
+  }
+
+  let nextGroupInviteLink =
+    nextGroupChatId !== prevGroupChatId ? null : settings.telegram_group_invite_link || null;
+  if (typeof options.groupInviteLinkInput === 'string') {
+    const cleanInvite = options.groupInviteLinkInput.trim();
+    if (!cleanInvite) {
+      nextGroupInviteLink = null;
+    } else if (!isValidTelegramInviteLink(cleanInvite)) {
+      throw new Error('صيغة رابط دعوة جروب التليجرام غير صالحة — يجب أن يبدأ بـ https://t.me/+... أو https://t.me/...');
+    } else {
+      nextGroupInviteLink = cleanInvite;
     }
   }
 
@@ -306,6 +462,7 @@ export async function configureTelegramBotAndWebhook(options: {
        telegram_enabled = ?,
        telegram_sheikh_chat_id = ?,
        telegram_group_chat_id = ?,
+       telegram_group_invite_link = ?,
        updated_at = ?
      WHERE id = 1`,
     nextToken,
@@ -314,8 +471,21 @@ export async function configureTelegramBotAndWebhook(options: {
     nextEnabled,
     nextSheikhChatId,
     nextGroupChatId,
+    nextGroupInviteLink,
     now
   );
+
+  if (!nextGroupInviteLink && nextGroupChatId) {
+    await resolveTelegramGroupInviteLink(
+      {
+        ...settings,
+        telegram_bot_token: nextToken,
+        telegram_group_chat_id: nextGroupChatId,
+        telegram_group_invite_link: null,
+      },
+      { forceRefresh: true }
+    ).catch(() => undefined);
+  }
 
   await logAudit({
     actorType: 'sheikh',
@@ -450,6 +620,10 @@ export async function handleTelegramWebhookUpdate(update: unknown): Promise<{
     : [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ').trim() || null;
 
   if (chatType === 'group' || chatType === 'supergroup') {
+    const effectiveGroupId = getEffectiveTelegramGroupChatId(settings);
+    if (chatId === effectiveGroupId && !settings.telegram_group_invite_link) {
+      await resolveTelegramGroupInviteLink(settings, { forceRefresh: true }).catch(() => undefined);
+    }
     if (/^\/(id|chatid|start)(?:@\w+)?\b/i.test(text)) {
       const groupTitle = msg.chat.title ? ` (${escapeHtml(msg.chat.title)})` : '';
       await sendTelegramMessage({
@@ -838,6 +1012,11 @@ export async function testSendToTelegramGroup(options: {
       new Date().toISOString()
     );
   }
+
+  await resolveTelegramGroupInviteLink(
+    { ...settings, telegram_group_chat_id: rawGroupId },
+    { forceRefresh: true, groupChatIdOverride: rawGroupId }
+  ).catch(() => undefined);
 
   return { ok: true, chatId: rawGroupId, messageId: res.messageId };
 }
@@ -1359,7 +1538,8 @@ export async function getTelegramStatusPayload() {
       hasTelegramBotToken: effectiveBotToken,
       telegram_bot_username: settings.telegram_bot_username || '',
       telegram_sheikh_chat_id: settings.telegram_sheikh_chat_id || '',
-      telegram_group_chat_id: settings.telegram_group_chat_id || '',
+      telegram_group_chat_id: settings.telegram_group_chat_id || DEFAULT_TELEGRAM_GROUP_CHAT_ID,
+      telegram_group_invite_link: settings.telegram_group_invite_link || DEFAULT_TELEGRAM_GROUP_INVITE_LINK,
       effective_group_chat_id: effectiveGroupChatId,
       hasEnvGroupChatId,
       telegram_last_daily_absence_date: settings.telegram_last_daily_absence_date || null,

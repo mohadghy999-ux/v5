@@ -802,6 +802,7 @@ const SQLITE_SCHEMA_SQL = `
     telegram_enabled INTEGER NOT NULL DEFAULT 0,
     telegram_sheikh_chat_id TEXT,
     telegram_group_chat_id TEXT,
+    telegram_group_invite_link TEXT,
     telegram_last_daily_absence_date TEXT,
     telegram_last_weekly_report_week_key TEXT,
     updated_at TEXT NOT NULL
@@ -1233,6 +1234,7 @@ const POSTGRES_SCHEMA_SQL = `
     telegram_enabled INTEGER NOT NULL DEFAULT 0,
     telegram_sheikh_chat_id TEXT,
     telegram_group_chat_id TEXT,
+    telegram_group_invite_link TEXT,
     telegram_last_daily_absence_date TEXT,
     telegram_last_weekly_report_week_key TEXT,
     updated_at TEXT NOT NULL
@@ -1283,6 +1285,7 @@ export async function initDatabase(): Promise<void> {
       await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_enabled INTEGER NOT NULL DEFAULT 0;`);
       await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_sheikh_chat_id TEXT;`);
       await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_group_chat_id TEXT;`);
+      await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_group_invite_link TEXT;`);
       await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_last_daily_absence_date TEXT;`);
       await client.query(`ALTER TABLE whatsapp_settings ADD COLUMN IF NOT EXISTS telegram_last_weekly_report_week_key TEXT;`);
       await client.query(`DROP TRIGGER IF EXISTS enforce_max_three_student_accounts ON student_device_accounts;`);
@@ -1462,6 +1465,9 @@ export async function initDatabase(): Promise<void> {
   if (!waCols.some((c) => c.name === 'telegram_group_chat_id')) {
     await db.exec(`ALTER TABLE whatsapp_settings ADD COLUMN telegram_group_chat_id TEXT;`);
   }
+  if (!waCols.some((c) => c.name === 'telegram_group_invite_link')) {
+    await db.exec(`ALTER TABLE whatsapp_settings ADD COLUMN telegram_group_invite_link TEXT;`);
+  }
   if (!waCols.some((c) => c.name === 'telegram_last_daily_absence_date')) {
     await db.exec(`ALTER TABLE whatsapp_settings ADD COLUMN telegram_last_daily_absence_date TEXT;`);
   }
@@ -1586,16 +1592,39 @@ export async function initDatabase(): Promise<void> {
     }
   }
 
-  const existingWa = await db.get('SELECT id FROM whatsapp_settings WHERE id = 1');
+  const existingWa = await db.get<{
+    id: number;
+    telegram_group_chat_id?: string | null;
+    telegram_group_invite_link?: string | null;
+  }>(
+    'SELECT id, telegram_group_chat_id, telegram_group_invite_link FROM whatsapp_settings WHERE id = 1'
+  );
   if (!existingWa) {
     await db.run(
       `INSERT INTO whatsapp_settings (
         id, connection_mode, daily_absence_enabled, daily_absence_hour, daily_absence_minute,
-        weekly_reports_enabled, weekly_reports_day, weekly_reports_hour, updated_at
-      ) VALUES (1, ?, 1, 8, 30, 1, 5, 18, ?)`,
+        weekly_reports_enabled, weekly_reports_day, weekly_reports_hour, telegram_group_chat_id, telegram_group_invite_link, updated_at
+      ) VALUES (1, ?, 1, 8, 30, 1, 5, 18, ?, ?, ?)`,
       isServerlessRuntime() ? 'wa_me' : 'baileys',
+      '-5257221189',
+      'https://t.me/+HDiZSQu9EAdkYTZk',
       now
     );
+  } else {
+    if (!existingWa.telegram_group_chat_id || !String(existingWa.telegram_group_chat_id).trim()) {
+      await db.run(
+        `UPDATE whatsapp_settings SET telegram_group_chat_id = ?, updated_at = ? WHERE id = 1`,
+        '-5257221189',
+        now
+      );
+    }
+    if (!existingWa.telegram_group_invite_link || !String(existingWa.telegram_group_invite_link).trim()) {
+      await db.run(
+        `UPDATE whatsapp_settings SET telegram_group_invite_link = ?, updated_at = ? WHERE id = 1`,
+        'https://t.me/+HDiZSQu9EAdkYTZk',
+        now
+      );
+    }
   }
 
   // Seed default groups if empty
